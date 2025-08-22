@@ -4,6 +4,28 @@ import React, { useState, useMemo, useRef, useEffect } from "react";
 // Update: Svarūpadīpa uses your Radha–Krishna image when provided (visible only after entering).
 //         Deśāntara scene is close-up (on the tower). Map remains parchment-style with pan/zoom.
 
+// --- tiny sound util for alarm beep ---
+function playBeep() {
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+
+  osc.type = "square";        // harsher, cuts through
+  osc.frequency.value = 880;  // A5
+
+  osc.connect(gain);
+  gain.connect(ctx.destination);
+
+  const now = ctx.currentTime;
+  gain.gain.setValueAtTime(0.4, now);             // loud enough
+  gain.gain.exponentialRampToValueAtTime(0.001, now + 5); // fade out
+
+  osc.start(now);
+  osc.stop(now + 5);  // full 10-second beep
+  setTimeout(() => ctx.close(), 11000);
+}
+
+
 // ----------------- DATA -----------------
 const ZONES = [
   { key: "Svarupadipa",    name: "Svarūpadīpa",    terrain: "generic" },
@@ -73,7 +95,7 @@ function TerrainGlyph({ x, y, terrain, glow }) {
 }
 
 // ----------------- SCENE IMAGE GENERATOR -----------------
-function SceneImage({ zoneKey, rkImage }) {
+function SceneImage({ zoneKey, rkImage, remainingText }) {
   const spec = useMemo(() => {
     if (zoneKey === 'Sadhanapur') return { sky:["#203047","#406080"], land:"#6a5a3a", accents:"#caa96b", motif:"dragon", relief:"mountain" };
     if (zoneKey === 'Svarupadipa') return { sky:["#f6e7c8","#e6cda1"], land:"#8bb39a", accents:"#d2b07a", motif: rkImage ? 'rkImage' : 'lotusRK', relief:"lake" };
@@ -97,6 +119,13 @@ function SceneImage({ zoneKey, rkImage }) {
 
   const [dragonPos, setDragonPos] = useState({ x: 520, y: 480 });
   const [breath, setBreath] = useState(false);
+  // Heartbeat to re-render countdown text
+  const [nowTick, setNowTick] = useState(Date.now());
+
+  useEffect(() => {
+    const id = setInterval(() => setNowTick(Date.now()), 500); // 2 Hz is enough
+    return () => clearInterval(id);
+  }, []);
 
   return (
     <svg
@@ -424,6 +453,16 @@ function SceneImage({ zoneKey, rkImage }) {
           </g>
         </g>
       )}
+      {remainingText && (
+        <text
+          x="500" y="60" textAnchor="middle"
+          fontSize="20" fontWeight="700"
+          fill="#201c15"
+          style={{ fontFamily: "sans-serif", letterSpacing: "0.5px" }}
+        >
+          {remainingText}
+        </text>
+      )}
     </svg>
   );
 }
@@ -432,6 +471,12 @@ function SceneImage({ zoneKey, rkImage }) {
 export default function TerrainMap() {
   const [viewMode, setViewMode] = useState('map');
   const [selected, setSelected] = useState(null); // SKY when null on map
+  // Alarm state: each zone can have its own timer
+  const [alarms, setAlarms] = useState(() => {
+    try { return JSON.parse(localStorage.getItem('inner_world_alarms') || '{}'); }
+    catch { return {}; }
+  });
+
 
   // Pan/zoom for map
   const [view, setView] = useState({ scale: 1, tx: 0, ty: 0 });
@@ -444,6 +489,9 @@ export default function TerrainMap() {
   const [input, setInput] = useState("");
   // Optional Radha–Krishna image (user-provided)
   const [rkImage, setRkImage] = useState(null);
+  // force renders so countdowns update even when map is idle
+  const [, forceRender] = useState(0);
+
 
   const log = (zoneKey, message, role) => {
     setJournal((J) => {
@@ -499,6 +547,13 @@ export default function TerrainMap() {
   };
 
   useEffect(() => {
+    const id = setInterval(() => {
+      forceRender(v => v + 1); // re-render ~2 Hz
+    }, 500);
+    return () => clearInterval(id);
+  }, []);
+
+  useEffect(() => {
     const onKey = (e) => { if (e.key === "Escape") { setViewMode('map'); setSelected(null); zoomHome(); } };
     window.addEventListener("keydown", onKey);
 
@@ -514,6 +569,12 @@ export default function TerrainMap() {
   // Persist journal and image
   useEffect(() => { try { localStorage.setItem('inner_world_journal', JSON.stringify(journal)); } catch {} }, [journal]);
   useEffect(() => { try { if (rkImage) localStorage.setItem('inner_world_rkImage', rkImage); } catch {} }, [rkImage]);
+  // Persist alarms in localStorage
+  useEffect(() => {
+    try { localStorage.setItem('inner_world_alarms', JSON.stringify(alarms)); }
+    catch {}
+  }, [alarms]);
+
 
   const handleSelect = (z) => {
     if (dragRef.current.moved > 6) { dragRef.current.moved = 0; return; }
@@ -527,6 +588,69 @@ export default function TerrainMap() {
   };
 
   const info = selected ? DETAILS[selected] : null;
+  // ---- ALARM HELPERS + AUTO TICK ----
+  const nowTs = () => Date.now();
+
+  const remainingMs = (zoneKey) => {
+    const a = alarms[zoneKey];
+    if (!a || !a.active || !a.target) return null;
+    return a.target - nowTs();
+  };
+
+  const fmt = (tms) => {
+    if (tms == null) return '--:--';
+    const s = Math.max(0, Math.floor(tms/1000));
+    const m = Math.floor(s/60), r = s % 60;
+    return `${String(m).padStart(2,'0')}:${String(r).padStart(2,'0')}`;
+  };
+
+  // start a countdown that begins immediately
+  const startTimer = (zoneKey, minutes, label='') => {
+    const t = nowTs() + Math.max(1, Math.floor(minutes*60))*1000;
+    setAlarms(A => ({ ...A, [zoneKey]: { target:t, label, active:true, fired:false }}));
+  };
+
+  // schedule for a clock time today/tomorrow
+  const scheduleAtClock = (zoneKey, hh, mm, label='') => {
+    const d = new Date(); d.setSeconds(0,0); d.setHours(hh, mm, 0, 0);
+    if (d.getTime() <= nowTs()) d.setTime(d.getTime() + 86400000);
+    setAlarms(A => ({ ...A, [zoneKey]: { target:d.getTime(), label, active:true, fired:false }}));
+  };
+
+  const pauseTimer = (zoneKey) => {
+    const a = alarms[zoneKey]; if (!a || !a.active) return;
+    const rem = Math.max(0, (a.target||0) - Date.now());
+    setAlarms(A => ({ ...A, [zoneKey]: { ...a, active:false, pausedRemaining: rem } }));
+  };
+
+  const resumeTimer = (zoneKey) => {
+    const a = alarms[zoneKey]; if (!a || a.active) return;
+    const rem = Math.max(0, a.pausedRemaining||0);
+    setAlarms(A => ({ ...A, [zoneKey]: { ...a, target: Date.now() + rem, active:true, pausedRemaining: undefined } }));
+  };
+  
+  const clearTimer = (zoneKey) => setAlarms(A => { const B={...A}; delete B[zoneKey]; return B; });
+
+  // auto ticker: no need to press Resume; this runs globally
+  useEffect(() => {
+    const id = setInterval(() => {
+      setAlarms(A => {
+        let changed = false; const B = { ...A };
+        for (const k of Object.keys(B)) {
+          const a = B[k];
+          if (!a || !a.active || !a.target) continue;
+          if (a.target - nowTs() <= 0 && !a.fired) {
+            playBeep(); playBeep();
+            log(k, `⏰ Alarm: ${a.label || DETAILS[k]?.title || k}`, 'guide');
+            B[k] = { ...a, active:false, fired:true };
+            changed = true;
+          }
+        }
+        return changed ? B : A;
+      });
+    }, 500);
+    return () => clearInterval(id);
+  }, []);
 
   const sendMessage = () => {
     const text = input.trim(); if (!text) return; setInput("");
@@ -628,6 +752,12 @@ export default function TerrainMap() {
                      role="button" tabIndex={0} aria-label={`Enter ${z.name}`} onKeyDown={(e)=>{ if(e.key==='Enter' || e.key===' ') { e.preventDefault(); e.stopPropagation(); setSelected(z.key); setTimeout(()=>setViewMode('scene'), 150); if (!journal[z.key]||journal[z.key].length===0){ const first = DETAILS[z.key].bullets?.[0] || 'Welcome'; log(z.key, first, 'guide'); } } }}>
                     <TerrainGlyph x={p.x} y={p.y} terrain={z.terrain} />
                     <Label x={p.x} y={p.y + 28} text={z.name} />
+                    {/* Show countdown if active */}
+                    {remainingMs(z.key) != null && (
+                      <text x={p.x} y={p.y-34} textAnchor="middle" fontSize={12} fontWeight={700} fill="#2a2419">
+                        {fmt(remainingMs(z.key))}
+                      </text>
+                    )}
                   </g>
                 );
               })}
@@ -639,7 +769,7 @@ export default function TerrainMap() {
         {viewMode === 'scene' && selected && (
           <div className="absolute inset-0 animate-[fadeIn_280ms_ease-out]">
             <style>{`@keyframes fadeIn{from{opacity:0;transform:scale(1.02)} to{opacity:1;transform:scale(1)}}`}</style>
-            <SceneImage zoneKey={selected} rkImage={rkImage} />
+            <SceneImage zoneKey={selected} rkImage={rkImage} remainingText={fmt(remainingMs(selected))} />
             <div className="absolute left-3 top-3 flex items-center gap-2">
               <div className="rounded bg-white/70 px-3 py-1 text-sm font-semibold shadow">{DETAILS[selected].title}</div>
               {selected==='Svarupadipa' && (
@@ -649,6 +779,45 @@ export default function TerrainMap() {
                 </label>
               )}
               <button onClick={() => { setViewMode('map'); setSelected(null); zoomHome(); }} className="rounded bg-amber-50/90 px-3 py-1 text-sm font-semibold shadow border border-amber-900/20 hover:bg-amber-100">Back to Sky</button>
+            </div>
+            <div className="absolute right-3 top-3 w-64 rounded-lg bg-white/85 p-3 shadow border border-amber-900/20 text-sm">
+              <div className="font-bold mb-2">Timer — {DETAILS[selected]?.title?.split(' — ')[0]}</div>
+
+              {/* quick presets */}
+              <div className="flex gap-2 mb-2">
+                <button onClick={()=>startTimer(selected,2,'2m')} className="px-2 py-1 rounded border hover:bg-amber-50">+2m</button>
+                <button onClick={()=>startTimer(selected,5,'5m')} className="px-2 py-1 rounded border hover:bg-amber-50">+5m</button>
+                <button onClick={()=>startTimer(selected,10,'10m')} className="px-2 py-1 rounded border hover:bg-amber-50">+10m</button>
+              </div>
+
+              {/* custom minutes */}
+              <div className="mb-2 grid grid-cols-3 gap-2">
+                <input id="imMin" type="number" min="1" max="600" placeholder="min"
+                      className="col-span-2 rounded border px-2 py-1"
+                      onKeyDown={(e)=>{ if(e.key==='Enter'){ const v=parseInt(e.currentTarget.value||'0',10); if(v>0) { startTimer(selected, v, `${v}m`); e.currentTarget.value=''; }}}} />
+                <button onClick={()=>{ const el=document.getElementById('imMin'); if(el && el.value){ const v=parseInt(el.value,10); if(v>0){ startTimer(selected, v, `${v}m`); el.value=''; }}}}
+                        className="rounded border px-2 py-1 hover:bg-amber-50">Start</button>
+              </div>
+
+              {/* schedule at clock time */}
+              <div className="mb-2 flex items-center gap-2">
+                <input id="imHH" type="number" min="0" max="23" placeholder="hh" className="w-14 rounded border px-2 py-1" />
+                <span>:</span>
+                <input id="imMM" type="number" min="0" max="59" placeholder="mm" className="w-14 rounded border px-2 py-1" />
+                <button onClick={()=>{
+                  const hh=parseInt(document.getElementById('imHH')?.value||'0',10);
+                  const mm=parseInt(document.getElementById('imMM')?.value||'0',10);
+                  if(Number.isFinite(hh) && Number.isFinite(mm)) scheduleAtClock(selected, hh, mm, 'clock');
+                }} className="rounded border px-2 py-1 hover:bg-amber-50">At time</button>
+              </div>
+
+              <div className="text-stone-700 mb-2">Remaining: <b>{fmt(remainingMs(selected))}</b></div>
+
+              <div className="flex gap-2">
+                <button onClick={()=>resumeTimer(selected)} className="px-2 py-1 rounded border hover:bg-amber-50">Resume</button>
+                <button onClick={()=>pauseTimer(selected)} className="px-2 py-1 rounded border hover:bg-amber-50">Pause</button>
+                <button onClick={()=>clearTimer(selected)} className="px-2 py-1 rounded border hover:bg-amber-50 text-red-700">Clear</button>
+              </div>
             </div>
           </div>
         )}
